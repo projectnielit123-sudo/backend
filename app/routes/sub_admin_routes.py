@@ -1,3 +1,4 @@
+import secrets
 from datetime import date, datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -65,6 +66,90 @@ class ExpenseCreate(BaseModel):
     description: str
     amount: float
     receipt_url: str | None = None
+
+
+class EnrollStudentRequest(BaseModel):
+    full_name: str
+    email: str
+    password: str | None = None
+    phone: str | None = None
+    roll_number: str | None = None
+    programme_branch_semester: str
+    father_name: str
+    mother_name: str
+    dob: str
+    blood_group: str | None = None
+    correspondence_address: str
+    correspondence_phone: str | None = None
+    permanent_address: str
+    permanent_phone: str | None = None
+    local_guardian_name_address: str | None = None
+    local_guardian_phone: str | None = None
+    father_occupation: str | None = None
+    father_phone: str | None = None
+    mother_occupation: str | None = None
+    mother_phone: str | None = None
+    emergency_contact_name: str
+    emergency_residence_phone: str | None = None
+    emergency_office_phone: str | None = None
+    emergency_relationship: str
+    fee_details: str | None = None
+    room_allotted: str | None = None
+    other_info: str | None = None
+    rules_accepted: bool = False
+
+
+@router.post("/students/enroll")
+def enroll_student(
+    payload: EnrollStudentRequest,
+    _user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    """Enroll a student via the NIELIT Hostel Admission Form and generate a Login ID."""
+    if not payload.rules_accepted:
+        raise HTTPException(status_code=400, detail="Rules and declaration must be accepted.")
+
+    supabase = get_supabase_admin()
+    login_id = f"NIELIT-2026-{secrets.token_hex(2).upper()}"
+    temp_password = payload.password or secrets.token_urlsafe(8)
+
+    try:
+        auth_res = supabase.auth.admin.create_user(
+            {
+                "email": payload.email,
+                "password": temp_password,
+                "email_confirm": True,
+                "user_metadata": {
+                    "full_name": payload.full_name,
+                    "role": "student",
+                    "login_id": login_id,
+                },
+            }
+        )
+        user_id = auth_res.user.id
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to create student account: {exc}")
+
+    admission_details = payload.model_dump(exclude={"password", "full_name", "email", "phone", "roll_number"})
+    profile_row = {
+        "id": user_id,
+        "email": payload.email,
+        "full_name": payload.full_name,
+        "phone": payload.phone or payload.correspondence_phone or payload.permanent_phone,
+        "roll_number": payload.roll_number,
+        "department": payload.programme_branch_semester,
+        "role": "student",
+        "approval_status": "approved",
+        "login_id": login_id,
+        "admission_details": admission_details,
+    }
+    res = supabase.table("profiles").upsert(profile_row).execute()
+
+    return {
+        "login_id": login_id,
+        "email": payload.email,
+        "temp_password": temp_password,
+        "profile": res.data[0] if res.data else profile_row,
+    }
 
 
 @router.get("/dashboard/summary")
