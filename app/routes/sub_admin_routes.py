@@ -1,0 +1,425 @@
+from datetime import date, datetime, timezone
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from app.deps import require_roles
+from app.supabase_client import get_supabase_admin
+
+router = APIRouter(prefix="/api/sub-admin", tags=["Sub-Admin (Warden)"])
+
+
+class ApprovalRequest(BaseModel):
+    approval_status: str  # 'approved' | 'rejected'
+
+
+class CreateRoomRequest(BaseModel):
+    room_number: str
+    floor: int = 1
+    capacity: int = 2
+
+
+class AllocateRoomRequest(BaseModel):
+    room_id: str
+    student_id: str
+    bed_number: int = 1
+
+
+class CreateFeeRequest(BaseModel):
+    student_id: str
+    fee_type: str  # 'hostel_admission' | 'mess_monthly'
+    academic_year: str | None = None
+    billing_month: str | None = None
+    amount: float
+    late_fine: float = 0.0
+    due_date: str
+
+
+class VerifyFeeRequest(BaseModel):
+    status: str  # 'paid' | 'unpaid' | 'overdue'
+
+
+class LeaveDecisionRequest(BaseModel):
+    decision: str  # 'approved' | 'rejected'
+
+
+class MessMenuUpsert(BaseModel):
+    day_of_week: str
+    breakfast: str
+    lunch: str
+    snacks: str
+    dinner: str
+
+
+class ComplaintStatusUpdate(BaseModel):
+    status: str  # 'pending' | 'in_progress' | 'resolved'
+
+
+class NoticeCreate(BaseModel):
+    title: str
+    content: str
+    category: str = "general"
+
+
+class ExpenseCreate(BaseModel):
+    expense_date: str | None = None
+    category: str
+    description: str
+    amount: float
+    receipt_url: str | None = None
+
+
+@router.get("/dashboard/summary")
+def dashboard_summary(_user: dict = Depends(require_roles("warden", "super_admin"))):
+    """Aggregated summary metrics for Sub-Admin (Warden) & Admin dashboards."""
+    supabase = get_supabase_admin()
+    today = date.today().isoformat()
+
+    students = supabase.table("profiles").select("id, approval_status").eq("role", "student").execute().data
+    rooms = supabase.table("rooms").select("capacity, occupied_count").execute().data
+    attendance = supabase.table("evening_attendance").select("id").eq("attendance_date", today).execute().data
+    pending_leaves = supabase.table("leave_requests").select("id").in_("status", ["pending", "authorized"]).execute().data
+    pending_complaints = supabase.table("complaints_maintenance").select("id, type").eq("status", "pending").execute().data
+    unpaid_fees = supabase.table("fees").select("id").in_("status", ["unpaid", "overdue", "pending_verification"]).execute().data
+
+    total_capacity = sum(r["capacity"] for r in rooms)
+    total_occupied = sum(r["occupied_count"] for r in rooms)
+    approved_students = sum(1 for s in students if s["approval_status"] == "approved")
+
+    return {
+        "total_students": approved_students,
+        "pending_verifications": sum(1 for s in students if s["approval_status"] == "pending"),
+        "total_rooms": len(rooms),
+        "occupied_beds": total_occupied,
+        "vacant_beds": max(0, total_capacity - total_occupied),
+        "present_today": len(attendance),
+        "not_marked_today": max(0, approved_students - len(attendance)),
+        "pending_leaves": len(pending_leaves),
+        "pending_complaints": sum(1 for c in pending_complaints if c["type"] == "complaint"),
+        "pending_maintenance": sum(1 for c in pending_complaints if c["type"] == "maintenance"),
+        "unpaid_or_pending_fees": len(unpaid_fees),
+    }
+
+
+@router.get("/students")
+def list_students(
+    approval_status: str | None = None,
+    _user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    supabase = get_supabase_admin()
+    query = supabase.table("profiles").select("*").eq("role", "student").order("created_at", desc=True)
+    if approval_status:
+        query = query.eq("approval_status", approval_status)
+    return query.execute().data
+
+
+@router.patch("/students/{student_id}/approval")
+def verify_student(
+    student_id: str,
+    payload: ApprovalRequest,
+    _user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    if payload.approval_status not in ("approved", "rejected"):
+        raise HTTPException(status_code=400, detail="approval_status must be 'approved' or 'rejected'")
+    supabase = get_supabase_admin()
+    resp = (
+        supabase.table("profiles")
+        .update({"approval_status": payload.approval_status})
+        .eq("id", student_id)
+        .eq("role", "student")
+        .execute()
+    )
+    if not resp.data:
+        raise HTTPException(status_code=404, detail="Student not found")
+    return resp.data[0]
+
+
+@router.get("/rooms")
+def list_rooms(_user: dict = Depends(require_roles("warden", "super_admin"))):
+    return get_supabase_admin().table("rooms").select("*").order("room_number").execute().data
+
+
+@router.post("/rooms")
+def create_room(
+    payload: CreateRoomRequest,
+    _user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    return get_supabase_admin().table("rooms").insert(payload.model_dump()).execute().data[0]
+
+
+@router.post("/rooms/allocate")
+def allocate_room(
+    payload: AllocateRoomRequest,
+    user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    supabase = get_supabase_admin()
+    room = supabase.table("rooms").select("*").eq("id", payload.room_id).maybe_single().execute().data
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if room["occupied_count"] >= room["capacity"]:
+        raise HTTPException(status_code=400, detail="Room is already full")
+
+    prev = (
+        supabase.table("room_allocations")
+        .select("*")
+        .eq("student_id", payload.student_id)
+        .eq("is_active", True)
+        .execute()
+        .data
+    )
+    for old in prev:
+        supabase.table("room_allocations").update({
+            "is_active": False,
+            "vacated_at": datetime.now(timezone.utc).isoformat(),
+        }).eq("id", old["id"]).execute()
+        old_room = supabase.table("rooms").select("occupied_count").eq("id", old["room_id"]).single().execute().data
+        new_count = max(0, old_room["occupied_count"] - 1)
+        supabase.table("rooms").update({"occupied_count": new_count, "status": "available"}).eq("id", old["room_id"]).execute()
+
+    alloc = supabase.table("room_allocations").insert({
+        "room_id": payload.room_id,
+        "student_id": payload.student_id,
+        "bed_number": payload.bed_number,
+        "allocated_by": user["id"],
+        "is_active": True,
+    }).execute().data[0]
+
+    updated_count = room["occupied_count"] + 1
+    supabase.table("rooms").update({
+        "occupied_count": updated_count,
+        "status": "full" if updated_count >= room["capacity"] else "available",
+    }).eq("id", payload.room_id).execute()
+
+    return alloc
+
+
+@router.get("/fees")
+def list_all_fees(_user: dict = Depends(require_roles("warden", "super_admin"))):
+    return (
+        get_supabase_admin()
+        .table("fees")
+        .select("*, profiles(full_name, roll_number, email)")
+        .order("due_date", desc=True)
+        .execute()
+        .data
+    )
+
+
+@router.post("/fees")
+def create_fee(
+    payload: CreateFeeRequest,
+    _user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    return get_supabase_admin().table("fees").insert(payload.model_dump()).execute().data[0]
+
+
+@router.patch("/fees/{fee_id}/verify")
+def verify_fee(
+    fee_id: str,
+    payload: VerifyFeeRequest,
+    user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    if payload.status not in ("paid", "unpaid", "overdue"):
+        raise HTTPException(status_code=400, detail="Invalid fee status")
+    resp = (
+        get_supabase_admin()
+        .table("fees")
+        .update({
+            "status": payload.status,
+            "verified_by": user["id"],
+            "verified_at": datetime.now(timezone.utc).isoformat(),
+        })
+        .eq("id", fee_id)
+        .execute()
+    )
+    if not resp.data:
+        raise HTTPException(status_code=404, detail="Fee record not found")
+    return resp.data[0]
+
+
+@router.get("/attendance")
+def list_attendance(
+    attendance_date: str | None = None,
+    _user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    query = (
+        get_supabase_admin()
+        .table("evening_attendance")
+        .select("*, profiles(full_name, roll_number, email)")
+        .order("attendance_date", desc=True)
+    )
+    if attendance_date:
+        query = query.eq("attendance_date", attendance_date)
+    return query.execute().data
+
+
+@router.get("/attendance/absentees")
+def get_absentees(
+    attendance_date: str | None = None,
+    _user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    target_date = attendance_date or date.today().isoformat()
+    supabase = get_supabase_admin()
+
+    students = (
+        supabase.table("profiles")
+        .select("id, full_name, roll_number, email, phone")
+        .eq("role", "student")
+        .eq("approval_status", "approved")
+        .eq("is_active", True)
+        .execute()
+        .data
+    )
+    present_rows = (
+        supabase.table("evening_attendance")
+        .select("student_id")
+        .eq("attendance_date", target_date)
+        .execute()
+        .data
+    )
+    present_ids = {r["student_id"] for r in present_rows}
+    leaves = (
+        supabase.table("leave_requests")
+        .select("student_id, leave_type, start_date, end_date")
+        .eq("status", "approved")
+        .lte("start_date", target_date)
+        .gte("end_date", target_date)
+        .execute()
+        .data
+    )
+    leave_by_student = {l["student_id"]: l for l in leaves}
+
+    return {
+        "date": target_date,
+        "absentees": [
+            {
+                **s,
+                "on_approved_leave": s["id"] in leave_by_student,
+                "leave_details": leave_by_student.get(s["id"]),
+            }
+            for s in students
+            if s["id"] not in present_ids
+        ],
+    }
+
+
+@router.get("/leaves")
+def list_all_leaves(_user: dict = Depends(require_roles("warden", "super_admin"))):
+    return (
+        get_supabase_admin()
+        .table("leave_requests")
+        .select("*, profiles!leave_requests_student_id_fkey(full_name, roll_number, email)")
+        .order("created_at", desc=True)
+        .execute()
+        .data
+    )
+
+
+@router.patch("/leaves/{leave_id}/approve")
+def approve_leave(
+    leave_id: str,
+    payload: LeaveDecisionRequest,
+    user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    if payload.decision not in ("approved", "rejected"):
+        raise HTTPException(status_code=400, detail="decision must be 'approved' or 'rejected'")
+    resp = (
+        get_supabase_admin()
+        .table("leave_requests")
+        .update({"warden_status": payload.decision, "warden_id": user["id"], "status": payload.decision})
+        .eq("id", leave_id)
+        .execute()
+    )
+    if not resp.data:
+        raise HTTPException(status_code=404, detail="Leave request not found")
+    return resp.data[0]
+
+
+@router.get("/mess-menu")
+def get_mess_menu(_user: dict = Depends(require_roles("warden", "super_admin"))):
+    return get_supabase_admin().table("mess_menu").select("*").execute().data
+
+
+@router.put("/mess-menu")
+def upsert_mess_menu(
+    payload: MessMenuUpsert,
+    user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    data = {**payload.model_dump(), "updated_by": user["id"], "updated_at": datetime.now(timezone.utc).isoformat()}
+    return get_supabase_admin().table("mess_menu").upsert(data, on_conflict="day_of_week").execute().data[0]
+
+
+@router.get("/complaints")
+def list_all_complaints(_user: dict = Depends(require_roles("warden", "super_admin"))):
+    return (
+        get_supabase_admin()
+        .table("complaints_maintenance")
+        .select("*, profiles!complaints_maintenance_student_id_fkey(full_name, roll_number)")
+        .order("created_at", desc=True)
+        .execute()
+        .data
+    )
+
+
+@router.patch("/complaints/{item_id}/status")
+def update_complaint_status(
+    item_id: str,
+    payload: ComplaintStatusUpdate,
+    user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    if payload.status not in ("pending", "in_progress", "resolved"):
+        raise HTTPException(status_code=400, detail="Invalid status")
+    updates: dict = {"status": payload.status}
+    if payload.status == "resolved":
+        updates["resolved_by"] = user["id"]
+        updates["resolved_at"] = datetime.now(timezone.utc).isoformat()
+    resp = get_supabase_admin().table("complaints_maintenance").update(updates).eq("id", item_id).execute()
+    if not resp.data:
+        raise HTTPException(status_code=404, detail="Record not found")
+    return resp.data[0]
+
+
+@router.get("/visitors")
+def list_all_visitors(_user: dict = Depends(require_roles("warden", "super_admin"))):
+    return (
+        get_supabase_admin()
+        .table("visitors")
+        .select("*, profiles(full_name, roll_number)")
+        .order("entry_time", desc=True)
+        .execute()
+        .data
+    )
+
+
+@router.get("/notices")
+def list_notices(_user: dict = Depends(require_roles("warden", "super_admin"))):
+    return get_supabase_admin().table("notices").select("*").order("created_at", desc=True).execute().data
+
+
+@router.post("/notices")
+def create_notice(
+    payload: NoticeCreate,
+    user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    return get_supabase_admin().table("notices").insert({"published_by": user["id"], **payload.model_dump()}).execute().data[0]
+
+
+@router.get("/expenses")
+def list_expenses(_user: dict = Depends(require_roles("warden", "super_admin"))):
+    return (
+        get_supabase_admin()
+        .table("warden_expenses")
+        .select("*, profiles(full_name)")
+        .order("expense_date", desc=True)
+        .execute()
+        .data
+    )
+
+
+@router.post("/expenses")
+def create_expense(
+    payload: ExpenseCreate,
+    user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    data = payload.model_dump()
+    if not data.get("expense_date"):
+        data["expense_date"] = date.today().isoformat()
+    return get_supabase_admin().table("warden_expenses").insert({"warden_id": user["id"], **data}).execute().data[0]
