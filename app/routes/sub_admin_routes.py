@@ -102,53 +102,53 @@ class EnrollStudentRequest(BaseModel):
 @router.post("/students/enroll")
 def enroll_student(
     payload: EnrollStudentRequest,
-    _user: dict = Depends(require_roles("warden", "super_admin")),
+    user: dict = Depends(require_roles("warden", "super_admin")),
 ):
-    """Enroll a student via the NIELIT Hostel Admission Form and generate a Login ID."""
+    """Enroll a student via NIELIT Hostel Admission Form and authorize their email for Google login."""
     if not payload.rules_accepted:
         raise HTTPException(status_code=400, detail="Rules and declaration must be accepted.")
 
     supabase = get_supabase_admin()
-    login_id = f"NIELIT-2026-{secrets.token_hex(2).upper()}"
-    temp_password = payload.password or secrets.token_urlsafe(8)
-
-    try:
-        auth_res = supabase.auth.admin.create_user(
-            {
-                "email": payload.email,
-                "password": temp_password,
-                "email_confirm": True,
-                "user_metadata": {
-                    "full_name": payload.full_name,
-                    "role": "student",
-                    "login_id": login_id,
-                },
-            }
-        )
-        user_id = auth_res.user.id
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Failed to create student account: {exc}")
-
+    email = payload.email.strip().lower()
+    existing = (
+        supabase.table("authorized_students")
+        .select("login_id")
+        .eq("email", email)
+        .maybe_single()
+        .execute()
+        .data
+    )
+    login_id = existing["login_id"] if existing else f"NIELIT-2026-{secrets.token_hex(2).upper()}"
     admission_details = payload.model_dump(exclude={"password", "full_name", "email", "phone", "roll_number"})
-    profile_row = {
-        "id": user_id,
-        "email": payload.email,
+    phone = payload.phone or payload.correspondence_phone or payload.permanent_phone
+
+    auth_row = {
+        "email": email,
+        "login_id": login_id,
         "full_name": payload.full_name,
-        "phone": payload.phone or payload.correspondence_phone or payload.permanent_phone,
+        "phone": phone,
         "roll_number": payload.roll_number,
         "department": payload.programme_branch_semester,
-        "role": "student",
+        "admission_details": admission_details,
+        "enrolled_by": user.get("id"),
+    }
+    supabase.table("authorized_students").upsert(auth_row, on_conflict="email").execute()
+
+    # Sync if a profile already exists for this email
+    supabase.table("profiles").update({
+        "full_name": payload.full_name,
+        "phone": phone,
+        "roll_number": payload.roll_number,
+        "department": payload.programme_branch_semester,
         "approval_status": "approved",
         "login_id": login_id,
         "admission_details": admission_details,
-    }
-    res = supabase.table("profiles").upsert(profile_row).execute()
+    }).eq("email", email).execute()
 
     return {
         "login_id": login_id,
-        "email": payload.email,
-        "temp_password": temp_password,
-        "profile": res.data[0] if res.data else profile_row,
+        "email": email,
+        "authorized": True,
     }
 
 
@@ -193,7 +193,31 @@ def list_students(
     query = supabase.table("profiles").select("*").eq("role", "student").order("created_at", desc=True)
     if approval_status:
         query = query.eq("approval_status", approval_status)
-    return query.execute().data
+    profiles = query.execute().data
+    if approval_status:
+        return profiles
+
+    existing_emails = {p["email"].lower() for p in profiles if p.get("email")}
+    pending_auth = (
+        supabase.table("authorized_students")
+        .select("*")
+        .order("created_at", desc=True)
+        .execute()
+        .data
+    )
+    unclaimed = [
+        {
+            "id": a["id"],
+            "full_name": a["full_name"],
+            "email": a["email"],
+            "roll_number": a.get("roll_number"),
+            "login_id": a.get("login_id"),
+            "approval_status": "authorized",
+        }
+        for a in pending_auth
+        if a["email"].lower() not in existing_emails
+    ]
+    return unclaimed + profiles
 
 
 @router.patch("/students/{student_id}/approval")

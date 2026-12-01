@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from typing import Any, Callable
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -26,16 +27,39 @@ def get_current_user(
     profile_resp = supabase.table("profiles").select("*").eq("id", auth_user.id).maybe_single().execute()
     profile = profile_resp.data
     if not profile:
-        metadata = auth_user.user_metadata or {}
+        email = (auth_user.email or "").strip().lower()
+        auth_student = (
+            supabase.table("authorized_students")
+            .select("*")
+            .eq("email", email)
+            .maybe_single()
+            .execute()
+            .data
+        )
+        if not auth_student:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your Google email is not enrolled. Please contact Hostel Admin or Sub-Admin.",
+            )
+
         new_profile = {
             "id": auth_user.id,
-            "email": auth_user.email,
-            "full_name": metadata.get("full_name") or metadata.get("name") or (auth_user.email or "User").split("@")[0],
+            "email": email,
+            "full_name": auth_student["full_name"],
+            "phone": auth_student.get("phone"),
+            "roll_number": auth_student.get("roll_number"),
+            "department": auth_student.get("department"),
             "role": "student",
-            "approval_status": "pending",
+            "approval_status": "approved",
+            "login_id": auth_student["login_id"],
+            "admission_details": auth_student.get("admission_details") or {},
         }
-        created = supabase.table("profiles").insert(new_profile).execute()
+        created = supabase.table("profiles").upsert(new_profile).execute()
         profile = created.data[0]
+        supabase.table("authorized_students").update({
+            "claimed_user_id": auth_user.id,
+            "claimed_at": datetime.now(timezone.utc).isoformat(),
+        }).eq("id", auth_student["id"]).execute()
 
     if not profile.get("is_active", True):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
