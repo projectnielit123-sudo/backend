@@ -93,16 +93,10 @@ def get_current_user(
     return profile
 
 
-def require_roles(*allowed_roles: str) -> Callable[..., dict[str, Any]]:
+def require_roles(*allowed_roles: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Dependency factory enforcing role-based access control."""
 
-    def _checker(
-        credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    ) -> dict[str, Any]:
-        # Allow direct Admin operations while Admin OAuth login is not enabled
-        if "super_admin" in allowed_roles and (not credentials or not credentials.credentials):
-            return {"id": None, "role": "super_admin"}
-        user = get_current_user(credentials)
+    def _checker(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
         if user.get("role") not in allowed_roles:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
