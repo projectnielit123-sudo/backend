@@ -29,9 +29,19 @@ app.add_middleware(
 )
 
 
-@app.exception_handler(Exception)
-async def unhandled_exception_handler(_request: Request, exc: Exception):
-    return JSONResponse(status_code=500, content={"detail": str(exc)})
+@app.middleware("http")
+async def catch_exceptions_with_cors(request: Request, call_next):
+    try:
+        return await call_next(request)
+    except Exception as exc:
+        origin = request.headers.get("origin", "")
+        headers = {}
+        if origin in allowed_origins:
+            headers = {
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Credentials": "true",
+            }
+        return JSONResponse(status_code=500, content={"detail": str(exc)}, headers=headers)
 
 
 @app.get("/health")
