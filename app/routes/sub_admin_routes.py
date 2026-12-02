@@ -353,7 +353,7 @@ def list_all_fees(_user: dict = Depends(require_roles("warden", "super_admin")))
     return (
         get_supabase_admin()
         .table("fees")
-        .select("*, profiles(full_name, roll_number, email)")
+        .select("*, profiles!fees_student_id_fkey(full_name, roll_number, email)")
         .order("due_date", desc=True)
         .execute()
         .data
