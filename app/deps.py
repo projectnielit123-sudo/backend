@@ -28,6 +28,16 @@ def get_current_user(
     profile = profile_resp.data
     if not profile:
         email = (auth_user.email or "").strip().lower()
+        if email == "projectnielit123@gmail.com":
+            created = supabase.table("profiles").upsert({
+                "id": auth_user.id,
+                "email": email,
+                "full_name": (auth_user.user_metadata or {}).get("full_name") or "Hostel Admin",
+                "role": "super_admin",
+                "approval_status": "approved",
+            }).execute()
+            return created.data[0]
+
         auth_student = (
             supabase.table("authorized_students")
             .select("*")
