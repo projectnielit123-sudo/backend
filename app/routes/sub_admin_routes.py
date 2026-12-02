@@ -1,7 +1,7 @@
 import secrets
 from datetime import date, datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from app.deps import require_roles
 from app.supabase_client import get_supabase_admin
 
@@ -69,6 +69,8 @@ class ExpenseCreate(BaseModel):
 
 
 class EnrollStudentRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     full_name: str
     email: str
     password: str | None = None
