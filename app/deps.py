@@ -56,6 +56,17 @@ def get_current_user(
         }
         created = supabase.table("profiles").upsert(new_profile).execute()
         profile = created.data[0]
+        pending_alloc = (auth_student.get("admission_details") or {}).get("pending_room_allocation")
+        if pending_alloc and pending_alloc.get("room_id"):
+            supabase.table("room_allocations").insert({
+                "room_id": pending_alloc["room_id"],
+                "student_id": auth_user.id,
+                "bed_number": pending_alloc.get("bed_number", 1),
+                "room_type": pending_alloc.get("room_type"),
+                "issued_items": pending_alloc.get("issued_items") or [],
+                "allocated_by": pending_alloc.get("allocated_by"),
+                "is_active": True,
+            }).execute()
         supabase.table("authorized_students").update({
             "claimed_user_id": auth_user.id,
             "claimed_at": datetime.now(timezone.utc).isoformat(),

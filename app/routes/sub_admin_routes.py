@@ -22,6 +22,8 @@ class AllocateRoomRequest(BaseModel):
     room_id: str
     student_id: str
     bed_number: int = 1
+    room_type: str | None = None
+    issued_items: list[str] = []
 
 
 class CreateFeeRequest(BaseModel):
@@ -196,6 +198,18 @@ def list_students(
     if approval_status:
         query = query.eq("approval_status", approval_status)
     profiles = query.execute().data
+
+    allocs = (
+        supabase.table("room_allocations")
+        .select("*, rooms(room_number, floor)")
+        .eq("is_active", True)
+        .execute()
+        .data
+    )
+    alloc_by_student = {a["student_id"]: a for a in allocs}
+    for p in profiles:
+        p["room_allocation"] = alloc_by_student.get(p["id"])
+
     if approval_status:
         return profiles
 
@@ -212,9 +226,13 @@ def list_students(
             "id": a["id"],
             "full_name": a["full_name"],
             "email": a["email"],
+            "phone": a.get("phone"),
             "roll_number": a.get("roll_number"),
+            "department": a.get("department"),
             "login_id": a.get("login_id"),
             "approval_status": "authorized",
+            "admission_details": a.get("admission_details") or {},
+            "room_allocation": (a.get("admission_details") or {}).get("pending_room_allocation"),
         }
         for a in pending_auth
         if a["email"].lower() not in existing_emails
@@ -268,30 +286,66 @@ def allocate_room(
     if room["occupied_count"] >= room["capacity"]:
         raise HTTPException(status_code=400, detail="Room is already full")
 
-    prev = (
-        supabase.table("room_allocations")
-        .select("*")
-        .eq("student_id", payload.student_id)
-        .eq("is_active", True)
-        .execute()
-        .data
-    )
-    for old in prev:
-        supabase.table("room_allocations").update({
-            "is_active": False,
-            "vacated_at": datetime.now(timezone.utc).isoformat(),
-        }).eq("id", old["id"]).execute()
-        old_room = supabase.table("rooms").select("occupied_count").eq("id", old["room_id"]).single().execute().data
-        new_count = max(0, old_room["occupied_count"] - 1)
-        supabase.table("rooms").update({"occupied_count": new_count, "status": "available"}).eq("id", old["room_id"]).execute()
+    profile = supabase.table("profiles").select("id").eq("id", payload.student_id).maybe_single().execute().data
+    if profile:
+        prev = (
+            supabase.table("room_allocations")
+            .select("*")
+            .eq("student_id", payload.student_id)
+            .eq("is_active", True)
+            .execute()
+            .data
+        )
+        for old in prev:
+            supabase.table("room_allocations").update({
+                "is_active": False,
+                "vacated_at": datetime.now(timezone.utc).isoformat(),
+            }).eq("id", old["id"]).execute()
+            old_room = supabase.table("rooms").select("occupied_count").eq("id", old["room_id"]).single().execute().data
+            new_count = max(0, old_room["occupied_count"] - 1)
+            supabase.table("rooms").update({"occupied_count": new_count, "status": "available"}).eq("id", old["room_id"]).execute()
 
-    alloc = supabase.table("room_allocations").insert({
-        "room_id": payload.room_id,
-        "student_id": payload.student_id,
-        "bed_number": payload.bed_number,
-        "allocated_by": user["id"],
-        "is_active": True,
-    }).execute().data[0]
+        alloc = supabase.table("room_allocations").insert({
+            "room_id": payload.room_id,
+            "student_id": payload.student_id,
+            "bed_number": payload.bed_number,
+            "room_type": payload.room_type,
+            "issued_items": payload.issued_items,
+            "allocated_by": user["id"],
+            "is_active": True,
+        }).execute().data[0]
+    else:
+        auth_student = (
+            supabase.table("authorized_students")
+            .select("*")
+            .eq("id", payload.student_id)
+            .maybe_single()
+            .execute()
+            .data
+        )
+        if not auth_student:
+            raise HTTPException(status_code=404, detail="Student not found")
+
+        details = dict(auth_student.get("admission_details") or {})
+        old_alloc = details.get("pending_room_allocation")
+        if old_alloc and old_alloc.get("room_id"):
+            old_room = supabase.table("rooms").select("occupied_count").eq("id", old_alloc["room_id"]).maybe_single().execute().data
+            if old_room:
+                new_count = max(0, old_room["occupied_count"] - 1)
+                supabase.table("rooms").update({"occupied_count": new_count, "status": "available"}).eq("id", old_alloc["room_id"]).execute()
+
+        alloc = {
+            "room_id": payload.room_id,
+            "student_id": payload.student_id,
+            "bed_number": payload.bed_number,
+            "room_type": payload.room_type,
+            "issued_items": payload.issued_items,
+            "allocated_by": user["id"],
+            "allocated_at": datetime.now(timezone.utc).isoformat(),
+            "rooms": {"room_number": room["room_number"], "floor": room["floor"]},
+        }
+        details["pending_room_allocation"] = alloc
+        supabase.table("authorized_students").update({"admission_details": details}).eq("id", payload.student_id).execute()
 
     updated_count = room["occupied_count"] + 1
     supabase.table("rooms").update({
