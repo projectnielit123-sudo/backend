@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 from app.deps import require_roles
-from app.supabase_client import get_supabase_admin
+from app.supabase_client import first_or_none, get_supabase_admin
 
 router = APIRouter(prefix="/api/sub-admin", tags=["Sub-Admin (Warden)"])
 
@@ -114,13 +114,8 @@ def enroll_student(
 
     supabase = get_supabase_admin()
     email = payload.email.strip().lower()
-    existing = (
-        supabase.table("authorized_students")
-        .select("login_id")
-        .eq("email", email)
-        .maybe_single()
-        .execute()
-        .data
+    existing = first_or_none(
+        supabase.table("authorized_students").select("login_id").eq("email", email)
     )
     login_id = existing["login_id"] if existing else f"NIELIT-2026-{secrets.token_hex(2).upper()}"
     admission_details = payload.model_dump(exclude={"password", "full_name", "email", "phone", "roll_number"})
@@ -280,13 +275,13 @@ def allocate_room(
     user: dict = Depends(require_roles("warden", "super_admin")),
 ):
     supabase = get_supabase_admin()
-    room = supabase.table("rooms").select("*").eq("id", payload.room_id).maybe_single().execute().data
+    room = first_or_none(supabase.table("rooms").select("*").eq("id", payload.room_id))
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
     if room["occupied_count"] >= room["capacity"]:
         raise HTTPException(status_code=400, detail="Room is already full")
 
-    profile = supabase.table("profiles").select("id").eq("id", payload.student_id).maybe_single().execute().data
+    profile = first_or_none(supabase.table("profiles").select("id").eq("id", payload.student_id))
     if profile:
         prev = (
             supabase.table("room_allocations")
@@ -315,13 +310,8 @@ def allocate_room(
             "is_active": True,
         }).execute().data[0]
     else:
-        auth_student = (
-            supabase.table("authorized_students")
-            .select("*")
-            .eq("id", payload.student_id)
-            .maybe_single()
-            .execute()
-            .data
+        auth_student = first_or_none(
+            supabase.table("authorized_students").select("*").eq("id", payload.student_id)
         )
         if not auth_student:
             raise HTTPException(status_code=404, detail="Student not found")
@@ -329,7 +319,9 @@ def allocate_room(
         details = dict(auth_student.get("admission_details") or {})
         old_alloc = details.get("pending_room_allocation")
         if old_alloc and old_alloc.get("room_id"):
-            old_room = supabase.table("rooms").select("occupied_count").eq("id", old_alloc["room_id"]).maybe_single().execute().data
+            old_room = first_or_none(
+                supabase.table("rooms").select("occupied_count").eq("id", old_alloc["room_id"])
+            )
             if old_room:
                 new_count = max(0, old_room["occupied_count"] - 1)
                 supabase.table("rooms").update({"occupied_count": new_count, "status": "available"}).eq("id", old_alloc["room_id"]).execute()

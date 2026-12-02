@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from app.supabase_client import get_supabase_admin
+from app.supabase_client import first_or_none, get_supabase_admin
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -24,8 +24,7 @@ def get_current_user(
     if not auth_user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
 
-    profile_resp = supabase.table("profiles").select("*").eq("id", auth_user.id).maybe_single().execute()
-    profile = profile_resp.data
+    profile = first_or_none(supabase.table("profiles").select("*").eq("id", auth_user.id))
     if not profile:
         email = (auth_user.email or "").strip().lower()
         if email == "projectnielit123@gmail.com":
@@ -38,13 +37,8 @@ def get_current_user(
             }).execute()
             return created.data[0]
 
-        auth_student = (
-            supabase.table("authorized_students")
-            .select("*")
-            .eq("email", email)
-            .maybe_single()
-            .execute()
-            .data
+        auth_student = first_or_none(
+            supabase.table("authorized_students").select("*").eq("email", email)
         )
         if not auth_student:
             raise HTTPException(

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from app.config import get_settings
 from app.deps import get_current_user
-from app.supabase_client import get_supabase_admin
+from app.supabase_client import first_or_none, get_supabase_admin
 
 router = APIRouter(prefix="/api/student", tags=["Student"])
 
@@ -66,15 +66,12 @@ def update_my_profile(payload: UpdateProfileRequest, user: dict = Depends(get_cu
 
 @router.get("/room")
 def get_my_room(user: dict = Depends(get_current_user)):
-    return (
+    return first_or_none(
         get_supabase_admin()
         .table("room_allocations")
         .select("*, rooms(*)")
         .eq("student_id", user["id"])
         .eq("is_active", True)
-        .maybe_single()
-        .execute()
-        .data
     )
 
 
@@ -146,16 +143,14 @@ def evening_check_in(
 
     today = date.today().isoformat()
     supabase = get_supabase_admin()
-    existing = (
+    existing = first_or_none(
         supabase.table("evening_attendance")
         .select("id")
         .eq("student_id", user["id"])
         .eq("attendance_date", today)
         .eq("session", "evening")
-        .maybe_single()
-        .execute()
     )
-    if existing.data:
+    if existing:
         raise HTTPException(status_code=409, detail="Evening attendance already recorded for today")
 
     # shortcut: face_verified stays False until YOLOv8 + face-embedding model is added later
