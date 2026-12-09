@@ -339,6 +339,7 @@ def allocate_room(
         details["pending_room_allocation"] = alloc
         supabase.table("authorized_students").update({"admission_details": details}).eq("id", payload.student_id).execute()
 
+    room = first_or_none(supabase.table("rooms").select("*").eq("id", payload.room_id))
     updated_count = room["occupied_count"] + 1
     supabase.table("rooms").update({
         "occupied_count": updated_count,
