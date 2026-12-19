@@ -1,6 +1,7 @@
 import math
-from datetime import date, datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException
+from datetime import date, datetime, timedelta, timezone
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from app.config import get_settings
 from app.deps import get_current_user
@@ -24,6 +25,11 @@ class SubmitReceiptRequest(BaseModel):
 class EveningCheckInRequest(BaseModel):
     latitude: float | None = None
     longitude: float | None = None
+    descriptor: list[float] | None = None
+
+
+class RegisterFaceRequest(BaseModel):
+    descriptor: list[float]
 
 
 class CreateLeaveRequest(BaseModel):
@@ -54,6 +60,43 @@ def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> flo
     dlambda = math.radians(lon2 - lon1)
     a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
     return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def _euclidean_distance(a: list[float], b: list[float]) -> float:
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+
+def _validate_descriptor(descriptor: list[float]) -> list[float]:
+    if len(descriptor) != 128 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in descriptor):
+        raise HTTPException(status_code=400, detail="Invalid face descriptor (expected 128 finite numbers)")
+    return [float(v) for v in descriptor]
+
+
+def _ist_now() -> datetime:
+    return datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+
+
+async def _check_network(request: Request) -> dict:
+    settings = get_settings()
+    ip = (
+        request.headers.get("cf-connecting-ip")
+        or (request.headers.get("x-forwarded-for", "").split(",")[0].strip())
+        or (request.client.host if request.client else "")
+    )
+    if not settings.vpnapi_key:
+        return {"ip": ip, "blocked": False, "reasons": [], "skipped": True}
+    if not ip:
+        return {"ip": ip, "blocked": True, "reasons": [], "error": "Could not detect your network address."}
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            res = await client.get(f"https://vpnapi.io/api/{ip}", params={"key": settings.vpnapi_key})
+        if res.status_code != 200:
+            return {"ip": ip, "blocked": True, "reasons": [], "error": f"Network check unavailable ({res.status_code})."}
+        sec = res.json().get("security", {})
+        reasons = [k for k in ("vpn", "proxy", "tor", "relay") if sec.get(k)]
+        return {"ip": ip, "blocked": len(reasons) > 0, "reasons": reasons, "skipped": False}
+    except Exception:
+        return {"ip": ip, "blocked": True, "reasons": [], "error": "Network check failed. Try again."}
 
 
 @router.patch("/profile")
@@ -120,28 +163,80 @@ def get_my_attendance(user: dict = Depends(get_current_user)):
     )
 
 
-@router.post("/attendance/check-in")
-def evening_check_in(
-    payload: EveningCheckInRequest,
+@router.post("/face/register")
+def register_face(
+    payload: RegisterFaceRequest,
     user: dict = Depends(get_current_user),
 ):
-    """Record daily evening attendance with geofence check (YOLOv8 face auth excluded for now)."""
+    """Store a student's 128-dim face descriptor (processed client-side, no raw photo saved)."""
+    descriptor = _validate_descriptor(payload.descriptor)
+    if user.get("face_descriptor") and user.get("role") not in ("warden", "super_admin"):
+        raise HTTPException(
+            status_code=403,
+            detail="Face is already registered. Ask the warden to reset it before re-registering.",
+        )
+    updated = (
+        get_supabase_admin()
+        .table("profiles")
+        .update({"face_descriptor": descriptor, "face_enrolled": True})
+        .eq("id", user["id"])
+        .execute()
+        .data[0]
+    )
+    return updated
+
+
+@router.get("/attendance/network-status")
+async def get_network_status(request: Request, _user: dict = Depends(get_current_user)):
+    return await _check_network(request)
+
+
+@router.post("/attendance/check-in")
+async def evening_check_in(
+    payload: EveningCheckInRequest,
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """Record daily evening attendance with geofence, optional VPN check, and face verification."""
     if user.get("approval_status") != "approved":
         raise HTTPException(status_code=403, detail="Account pending Warden approval")
 
     settings = get_settings()
-    location_verified = False
-    note = "Geolocation not provided"
+    if settings.enforce_attendance_window:
+        ist_hour = _ist_now().hour
+        if not (settings.attendance_window_start_hour <= ist_hour < settings.attendance_window_end_hour):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Attendance is only open between {settings.attendance_window_start_hour}:00 and {settings.attendance_window_end_hour}:00 IST.",
+            )
 
+    stored_descriptor = user.get("face_descriptor")
+    if not isinstance(stored_descriptor, list) or len(stored_descriptor) != 128:
+        raise HTTPException(status_code=400, detail="Register your face on the Profile page first.")
+    if payload.descriptor is None:
+        raise HTTPException(status_code=400, detail="Face scan is required to mark attendance.")
+
+    live_descriptor = _validate_descriptor(payload.descriptor)
+    face_distance = _euclidean_distance(live_descriptor, [float(v) for v in stored_descriptor])
+    if face_distance > settings.face_match_threshold:
+        raise HTTPException(status_code=400, detail="Face did not match. Try again in good light.")
+
+    net = await _check_network(request)
+    if net.get("blocked"):
+        detail = net.get("error") or f"Disable {'/'.join(net.get('reasons', []))} and try again."
+        raise HTTPException(status_code=400, detail=detail)
+
+    location_verified = False
+    dist_note = "Geolocation not provided"
     if payload.latitude is not None and payload.longitude is not None:
         dist = _haversine_meters(
             payload.latitude, payload.longitude,
             settings.hostel_latitude, settings.hostel_longitude,
         )
         location_verified = dist <= settings.hostel_geofence_meters
-        note = f"Distance from hostel: {dist:.1f}m"
+        dist_note = f"{dist:.1f}m from hostel"
 
-    today = date.today().isoformat()
+    today = _ist_now().date().isoformat()
     supabase = get_supabase_admin()
     existing = first_or_none(
         supabase.table("evening_attendance")
@@ -153,7 +248,7 @@ def evening_check_in(
     if existing:
         raise HTTPException(status_code=409, detail="Evening attendance already recorded for today")
 
-    # shortcut: face_verified stays False until YOLOv8 + face-embedding model is added later
+    note = f"{dist_note} · face dist {face_distance:.2f}"
     return supabase.table("evening_attendance").insert({
         "student_id": user["id"],
         "attendance_date": today,
@@ -162,8 +257,10 @@ def evening_check_in(
         "latitude": payload.latitude,
         "longitude": payload.longitude,
         "location_verified": location_verified,
-        "network_verified": True,
-        "face_verified": False,
+        "network_verified": not net.get("blocked", False),
+        "face_verified": True,
+        "face_distance": face_distance,
+        "ip": net.get("ip") or None,
         "verification_note": note,
     }).execute().data[0]
 

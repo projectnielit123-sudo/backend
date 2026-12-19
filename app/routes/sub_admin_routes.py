@@ -256,6 +256,25 @@ def verify_student(
     return resp.data[0]
 
 
+@router.post("/students/{student_id}/face/reset")
+def reset_student_face(
+    student_id: str,
+    _user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    """Allow warden/admin to clear a student's registered face descriptor so they can re-enroll."""
+    resp = (
+        get_supabase_admin()
+        .table("profiles")
+        .update({"face_descriptor": None, "face_enrolled": False})
+        .eq("id", student_id)
+        .eq("role", "student")
+        .execute()
+    )
+    if not resp.data:
+        raise HTTPException(status_code=404, detail="Student not found")
+    return {"ok": True, "id": student_id}
+
+
 @router.get("/rooms")
 def list_rooms(_user: dict = Depends(require_roles("warden", "super_admin"))):
     return get_supabase_admin().table("rooms").select("*").order("room_number").execute().data
