@@ -49,6 +49,28 @@ def health_check():
     return {"status": "ok", "service": "hms-backend"}
 
 
+@app.get("/api/settings")
+def get_public_settings():
+    """Public website branding (name, logo) and default fee settings."""
+    from app.routes.admin_routes import DEFAULT_HOSTEL_SETTINGS
+    from app.supabase_client import first_or_none, get_supabase_admin
+
+    try:
+        row = first_or_none(get_supabase_admin().table("hostel_settings").select("*").eq("id", 1))
+        if row:
+            return {
+                "id": 1,
+                "site_name": row.get("site_name") or DEFAULT_HOSTEL_SETTINGS["site_name"],
+                "logo_text": row.get("logo_text") or DEFAULT_HOSTEL_SETTINGS["logo_text"],
+                "logo_url": row.get("logo_url") or None,
+                "monthly_fee": float(row.get("monthly_fee") if row.get("monthly_fee") is not None else 3000),
+                "admission_fee": float(row.get("admission_fee") if row.get("admission_fee") is not None else 0),
+            }
+    except Exception:
+        pass
+    return DEFAULT_HOSTEL_SETTINGS
+
+
 app.include_router(auth_routes.router)
 app.include_router(admin_routes.router)
 app.include_router(sub_admin_routes.router)
