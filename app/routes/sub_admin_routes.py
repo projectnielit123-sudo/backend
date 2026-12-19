@@ -1,5 +1,6 @@
+import math
 import secrets
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 from app.deps import require_roles
@@ -10,6 +11,10 @@ router = APIRouter(prefix="/api/sub-admin", tags=["Sub-Admin (Warden)"])
 
 class ApprovalRequest(BaseModel):
     approval_status: str  # 'approved' | 'rejected'
+
+
+class AdminFaceRegisterRequest(BaseModel):
+    descriptor: list[float]
 
 
 class CreateRoomRequest(BaseModel):
@@ -204,6 +209,8 @@ def list_students(
     alloc_by_student = {a["student_id"]: a for a in allocs}
     for p in profiles:
         p["room_allocation"] = alloc_by_student.get(p["id"])
+        desc = p.get("face_descriptor")
+        p["face_enrolled"] = bool(p.get("face_enrolled")) or (isinstance(desc, list) and len(desc) == 128)
 
     if approval_status:
         return profiles
@@ -228,6 +235,8 @@ def list_students(
             "approval_status": "authorized",
             "admission_details": a.get("admission_details") or {},
             "room_allocation": (a.get("admission_details") or {}).get("pending_room_allocation"),
+            "face_enrolled": isinstance((a.get("admission_details") or {}).get("pending_face_descriptor"), list)
+            and len((a.get("admission_details") or {}).get("pending_face_descriptor")) == 128,
         }
         for a in pending_auth
         if a["email"].lower() not in existing_emails
@@ -256,22 +265,67 @@ def verify_student(
     return resp.data[0]
 
 
+@router.post("/students/{student_id}/face/register")
+def register_student_face(
+    student_id: str,
+    payload: AdminFaceRegisterRequest,
+    _user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    """Admin/Sub-Admin registers a student's 128-dim face signature (works before or after first login)."""
+    if len(payload.descriptor) != 128 or not all(
+        isinstance(v, (int, float)) and math.isfinite(v) for v in payload.descriptor
+    ):
+        raise HTTPException(status_code=400, detail="Invalid face descriptor (expected 128 finite numbers)")
+    descriptor = [float(v) for v in payload.descriptor]
+
+    supabase = get_supabase_admin()
+    profile = first_or_none(
+        supabase.table("profiles").select("id").eq("id", student_id).eq("role", "student")
+    )
+    if profile:
+        supabase.table("profiles").update({
+            "face_descriptor": descriptor,
+            "face_enrolled": True,
+        }).eq("id", student_id).execute()
+        return {"ok": True, "id": student_id, "face_enrolled": True, "target": "profile"}
+
+    auth_student = first_or_none(
+        supabase.table("authorized_students").select("*").eq("id", student_id)
+    )
+    if not auth_student:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    details = dict(auth_student.get("admission_details") or {})
+    details["pending_face_descriptor"] = descriptor
+    supabase.table("authorized_students").update({"admission_details": details}).eq("id", student_id).execute()
+    return {"ok": True, "id": student_id, "face_enrolled": True, "target": "authorized_students"}
+
+
 @router.post("/students/{student_id}/face/reset")
 def reset_student_face(
     student_id: str,
     _user: dict = Depends(require_roles("warden", "super_admin")),
 ):
-    """Allow warden/admin to clear a student's registered face descriptor so they can re-enroll."""
+    """Allow warden/admin to clear a student's registered face descriptor so it can be re-registered."""
+    supabase = get_supabase_admin()
     resp = (
-        get_supabase_admin()
-        .table("profiles")
+        supabase.table("profiles")
         .update({"face_descriptor": None, "face_enrolled": False})
         .eq("id", student_id)
         .eq("role", "student")
         .execute()
     )
-    if not resp.data:
+    if resp.data:
+        return {"ok": True, "id": student_id}
+
+    auth_student = first_or_none(
+        supabase.table("authorized_students").select("*").eq("id", student_id)
+    )
+    if not auth_student:
         raise HTTPException(status_code=404, detail="Student not found")
+    details = dict(auth_student.get("admission_details") or {})
+    details.pop("pending_face_descriptor", None)
+    supabase.table("authorized_students").update({"admission_details": details}).eq("id", student_id).execute()
     return {"ok": True, "id": student_id}
 
 
@@ -426,6 +480,87 @@ def list_attendance(
     if attendance_date:
         query = query.eq("attendance_date", attendance_date)
     return query.execute().data
+
+
+@router.get("/attendance/register")
+def get_attendance_register(
+    attendance_date: str | None = None,
+    _user: dict = Depends(require_roles("warden", "super_admin")),
+):
+    """Full daily attendance register for Admin/Sub-Admin (read-only view)."""
+    ist_today = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).date().isoformat()
+    target_date = attendance_date or ist_today
+    supabase = get_supabase_admin()
+
+    students = (
+        supabase.table("profiles")
+        .select("id, full_name, roll_number, email, phone, face_enrolled, face_descriptor")
+        .eq("role", "student")
+        .eq("approval_status", "approved")
+        .eq("is_active", True)
+        .order("full_name")
+        .execute()
+        .data
+    )
+    allocs = (
+        supabase.table("room_allocations")
+        .select("student_id, rooms(room_number)")
+        .eq("is_active", True)
+        .execute()
+        .data
+    )
+    room_by_student = {
+        a["student_id"]: (a.get("rooms") or {}).get("room_number")
+        for a in allocs
+    }
+    records = (
+        supabase.table("evening_attendance")
+        .select("*")
+        .eq("attendance_date", target_date)
+        .execute()
+        .data
+    )
+    record_by_student = {r["student_id"]: r for r in records}
+    leaves = (
+        supabase.table("leave_requests")
+        .select("student_id, leave_type, start_date, end_date")
+        .eq("status", "approved")
+        .lte("start_date", target_date)
+        .gte("end_date", target_date)
+        .execute()
+        .data
+    )
+    leave_by_student = {l["student_id"]: l for l in leaves}
+
+    rows = []
+    for s in students:
+        rec = record_by_student.get(s["id"])
+        lv = leave_by_student.get(s["id"])
+        desc = s.get("face_descriptor")
+        face_ready = bool(s.get("face_enrolled")) or (isinstance(desc, list) and len(desc) == 128)
+        if rec:
+            state = rec.get("status", "present")
+        elif lv:
+            state = "on leave"
+        else:
+            state = "absent"
+        rows.append({
+            "id": s["id"],
+            "full_name": s["full_name"],
+            "roll_number": s.get("roll_number"),
+            "email": s.get("email"),
+            "room_number": room_by_student.get(s["id"]),
+            "face_enrolled": face_ready,
+            "state": state,
+            "check_in_time": rec.get("check_in_time") if rec else None,
+            "face_verified": rec.get("face_verified") if rec else False,
+            "face_distance": rec.get("face_distance") if rec else None,
+            "location_verified": rec.get("location_verified") if rec else False,
+            "verification_note": rec.get("verification_note") if rec else None,
+            "leave_type": lv.get("leave_type") if lv else None,
+        })
+
+    return {"date": target_date, "records": rows}
 
 
 @router.get("/attendance/absentees")

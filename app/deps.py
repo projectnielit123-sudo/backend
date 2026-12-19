@@ -53,6 +53,9 @@ def get_current_user(
                 detail="Your room allocation is not completed yet. Please wait for Admin to allocate your room.",
             )
 
+        pending_face = (auth_student.get("admission_details") or {}).get("pending_face_descriptor")
+        has_pending_face = isinstance(pending_face, list) and len(pending_face) == 128
+
         new_profile = {
             "id": auth_user.id,
             "email": email,
@@ -64,6 +67,8 @@ def get_current_user(
             "approval_status": "approved",
             "login_id": auth_student["login_id"],
             "admission_details": auth_student.get("admission_details") or {},
+            "face_enrolled": has_pending_face,
+            "face_descriptor": pending_face if has_pending_face else None,
         }
         created = supabase.table("profiles").upsert(new_profile).execute()
         profile = created.data[0]

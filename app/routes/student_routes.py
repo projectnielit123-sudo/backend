@@ -168,13 +168,13 @@ def register_face(
     payload: RegisterFaceRequest,
     user: dict = Depends(get_current_user),
 ):
-    """Store a student's 128-dim face descriptor (processed client-side, no raw photo saved)."""
-    descriptor = _validate_descriptor(payload.descriptor)
-    if user.get("face_descriptor") and user.get("role") not in ("warden", "super_admin"):
+    """Face registration is restricted to Admin / Sub-Admin."""
+    if user.get("role") not in ("warden", "super_admin"):
         raise HTTPException(
             status_code=403,
-            detail="Face is already registered. Ask the warden to reset it before re-registering.",
+            detail="Only Hostel Admin or Sub-Admin can register a student's face.",
         )
+    descriptor = _validate_descriptor(payload.descriptor)
     updated = (
         get_supabase_admin()
         .table("profiles")
@@ -212,7 +212,10 @@ async def evening_check_in(
 
     stored_descriptor = user.get("face_descriptor")
     if not isinstance(stored_descriptor, list) or len(stored_descriptor) != 128:
-        raise HTTPException(status_code=400, detail="Register your face on the Profile page first.")
+        raise HTTPException(
+            status_code=403,
+            detail="Face registration pending. Ask Admin/Sub-Admin to complete Face Registration first.",
+        )
     if payload.descriptor is None:
         raise HTTPException(status_code=400, detail="Face scan is required to mark attendance.")
 
